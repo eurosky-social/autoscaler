@@ -41,7 +41,14 @@ type upCloudNodeGroup struct {
 	maxSize   int
 
 	nodes []cloudprovider.Instance
-	svc   upCloudService
+	// nodeNames maps the ID of each instance in nodes to its UpCloud node name.
+	nodeNames map[string]string
+	svc       upCloudService
+
+	// template describes a node of the group; nil, with templateErr set, when the
+	// group's plan could not be read.
+	template    *nodeTemplate
+	templateErr error
 
 	mu sync.Mutex
 }
@@ -172,7 +179,7 @@ func (u *upCloudNodeGroup) DeleteNodes(ctx context.Context, nodes []*apiv1.Node)
 	defer u.mu.Unlock()
 
 	for i := range nodes {
-		if err := u.deleteNode(ctx, nodes[i].GetName()); err != nil {
+		if err := u.deleteNode(ctx, u.upCloudNodeName(nodes[i])); err != nil {
 			return err
 		}
 		nodeGroup, err := u.waitNodeGroupState(ctx, upcloud.KubernetesNodeGroupStateRunning, timeoutWaitNodeGroupState)
@@ -190,6 +197,17 @@ func (u *upCloudNodeGroup) DeleteNodes(ctx context.Context, nodes []*apiv1.Node)
 func (u *upCloudNodeGroup) ForceDeleteNodes(ctx context.Context, nodes []*apiv1.Node) error {
 	klog.V(logDebug).Infof("UpCloud %s/NodeGroup.ForceDeleteNodes called", u.Id())
 	return u.DeleteNodes(ctx, nodes)
+}
+
+// upCloudNodeName returns the name UpCloud knows a node by. A registered node has
+// the same name in Kubernetes. An instance that never registered has no Node
+// object: the autoscaler removes it through a placeholder named after the
+// instance ID, which UpCloud would not find.
+func (u *upCloudNodeGroup) upCloudNodeName(node *apiv1.Node) string {
+	if name, ok := u.nodeNames[node.Spec.ProviderID]; ok && name != "" {
+		return name
+	}
+	return node.GetName()
 }
 
 func (u *upCloudNodeGroup) deleteNode(ctx context.Context, nodeName string) error {
@@ -260,9 +278,20 @@ func (u *upCloudNodeGroup) Exist(ctx context.Context) bool {
 // NodeInfo is expected to have a fully populated Node object, with all of the labels,
 // capacity and allocatable information as well as all pods that are started on
 // the node by default, using manifest (most likely only kube-proxy). Implementation optional.
+//
+// The template is built from the node group's plan, labels and taints
+// (upcloud_node_template.go). The autoscaler uses it while the group has no node,
+// which is what lets a group with a minimum of zero scale up again; it adds the
+// cluster's DaemonSet pods itself.
 func (u *upCloudNodeGroup) TemplateNodeInfo(ctx context.Context) (*framework.NodeInfo, error) {
 	klog.V(logDebug).Infof("UpCloud %s/NodeGroup.TemplateNodeInfo called", u.Id())
-	return nil, cloudprovider.ErrNotImplemented
+	if u.template == nil {
+		if u.templateErr != nil {
+			return nil, fmt.Errorf("no node template for node group %s: %w", u.Id(), u.templateErr)
+		}
+		return nil, cloudprovider.ErrNotImplemented
+	}
+	return framework.NewNodeInfo(u.template.node(u.name), nil), nil
 }
 
 // AtomicIncreaseSize tries to increase the size of the node group atomically.

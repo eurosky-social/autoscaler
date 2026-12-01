@@ -103,6 +103,31 @@ command:
   - --nodes=2:3:dev
 ```
 
+### Scale a node group to zero and back
+
+A node group whose spec has a minimum of zero is scaled down to no nodes when nothing needs it, and up again
+when a pod needs it:
+
+```yaml
+  - --nodes=1:1:system
+  - --nodes=0:1:batch
+```
+
+While the group has no node, the autoscaler works from a template of one, built from what the UpCloud API says
+about the group: the size in its plan name (`<cores>xCPU-<memory>GB`, or the custom plan), the disk of a Cloud
+Native, GPU or custom plan, its labels, its taints and its `max-pods` kubelet argument. A pod scales the group
+up when it would fit that node, so:
+
+- give the group a label and select it from the pod (`nodeSelector`), and a taint the pod tolerates if nothing
+  else should land there;
+- the template offers a little less memory and disk than the plan, as a real node does;
+- a group on a general purpose plan (its disk size is not in the group) offers no ephemeral storage: a pod that
+  requests `ephemeral-storage` does not scale it up from zero;
+- GPU resources are not in the template.
+
+Zero must be asked for with `--nodes`: a group without a spec keeps a minimum of one. The autoscaler runs on
+the cluster's own nodes, so keep at least one group, the one it runs on, at a minimum of one or more.
+
 ## Test scaling up
 
 Deploy example app

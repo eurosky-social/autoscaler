@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider/upcloud/pkg/github.com/upcloudltd/upcloud-go-api/v8/upcloud"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 )
@@ -93,6 +94,26 @@ func TestUpCloudNodeGroup_DeleteNodes(t *testing.T) {
 	}))
 	size, _ = g.TargetSize(t.Context())
 	require.Equal(t, kng.Count-1, size)
+}
+
+// An instance that never registered has no Node object: the autoscaler asks to
+// delete a placeholder named after the instance ID. UpCloud must get the node name.
+func TestUpCloudNodeGroup_DeleteNodes_Unregistered(t *testing.T) {
+	t.Parallel()
+
+	clusterID := uuid.New()
+	svc := newMockService(clusterID)
+	kng := svc.Clusters[clusterID.String()].NodeGroups[0]
+	instanceID := "upcloud:////00000000-0000-4000-8000-000000000001"
+	g := &upCloudNodeGroup{
+		size: kng.Count, maxSize: 20, name: kng.Name, svc: svc, clusterID: clusterID,
+		nodeNames: map[string]string{instanceID: "group1-node-1"},
+	}
+	require.NoError(t, g.DeleteNodes(t.Context(), []*v1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: instanceID}, Spec: v1.NodeSpec{ProviderID: instanceID}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "group1-node-0"}, Spec: v1.NodeSpec{ProviderID: "upcloud:////unknown"}},
+	}))
+	require.Equal(t, []string{"group1-node-1", "group1-node-0"}, svc.DeletedNodes)
 }
 
 func TestUpCloudNodeGroup_ForceDeleteNodes(t *testing.T) {
@@ -174,6 +195,19 @@ func TestUpCloudNodeGroup_TemplateNodeInfo(t *testing.T) {
 	g := &upCloudNodeGroup{}
 	_, err := g.TemplateNodeInfo(t.Context())
 	require.ErrorIs(t, err, cloudprovider.ErrNotImplemented)
+
+	tmpl, err := newNodeTemplate(&upcloud.KubernetesNodeGroup{Name: "test", Plan: "2xCPU-4GB"}, "fi-hel1")
+	require.NoError(t, err)
+	g = &upCloudNodeGroup{clusterID: uuid.New(), name: "test", template: tmpl}
+	info, err := g.TemplateNodeInfo(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, info.Node().Name, "test-template-")
+	require.Empty(t, info.Pods())
+
+	// Each call returns its own node: the autoscaler changes the one it is given.
+	other, err := g.TemplateNodeInfo(t.Context())
+	require.NoError(t, err)
+	require.NotEqual(t, info.Node().Name, other.Node().Name)
 }
 
 func TestUpCloudNodeGroup_AtomicIncreaseSize(t *testing.T) {
