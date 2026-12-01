@@ -43,6 +43,9 @@ const (
 	timeoutDeleteNode         time.Duration = time.Second * 20
 	timeoutWaitNodeGroupState time.Duration = time.Minute * 20
 
+	// nodeGroupMinSize is the minimum size of a node group that has no `--nodes`
+	// spec. Zero must be asked for: the autoscaler runs on the cluster's own
+	// nodes, and would otherwise be free to remove the last of them.
 	nodeGroupMinSize int = 1
 
 	logInfo  klog.Level = 4

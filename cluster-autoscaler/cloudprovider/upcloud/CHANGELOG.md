@@ -5,6 +5,16 @@ See updating [Changelog example here](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+### Added
+
+- node groups can scale up from zero: `TemplateNodeInfo` is implemented from the node group's plan, labels,
+  taints and kubelet arguments, and `--nodes` accepts a minimum of zero (`--nodes=0:1:batch`)
+
+### Fixed
+
+- a node that never registered with Kubernetes is deleted by its UpCloud node name, not by the instance ID of
+  the autoscaler's placeholder node
+
 ### Changed
 
 - synced `feat/cluster-autoscaler-cloudprovider-upcloud` with `master` branch (`ff19d41`)

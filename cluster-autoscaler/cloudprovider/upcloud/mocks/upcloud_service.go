@@ -31,8 +31,10 @@ import (
 type UpCloudService struct {
 	Clusters map[string]upcloud.KubernetesCluster
 	Plans    []upcloud.KubernetesPlan
-	nodes    map[string][]upcloud.KubernetesNode
-	mu       sync.Mutex
+	// DeletedNodes lists the node names DeleteKubernetesNodeGroupNode was asked to delete.
+	DeletedNodes []string
+	nodes        map[string][]upcloud.KubernetesNode
+	mu           sync.Mutex
 }
 
 // GetKubernetesNodeGroups list node groups
@@ -74,6 +76,7 @@ func (s *UpCloudService) DeleteKubernetesNodeGroupNode(ctx context.Context, r *r
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.DeletedNodes = append(s.DeletedNodes, r.NodeName)
 	nodes, ok := s.nodes[r.ClusterUUID]
 	if !ok {
 		return fmt.Errorf("node %s not found", r.NodeName)

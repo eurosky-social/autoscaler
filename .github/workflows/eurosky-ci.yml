@@ -1,0 +1,88 @@
+name: Eurosky CI
+
+# The eurosky fork's own workflow: tests the UpCloud provider and builds the
+# cluster-autoscaler image with it (BUILD_TAGS=upcloud). The default branch of
+# UpCloudLtd/autoscaler is mirrored here untouched; `eurosky` is the integration
+# branch. An image is pushed for every commit on `eurosky`, tagged
+# <cluster-autoscaler version>-eurosky-<short sha>; pull requests only build it.
+# eurosky-infra pins the tag that runs.
+on:
+  push:
+    branches: [eurosky]
+    paths:
+      - '.github/workflows/eurosky-ci.yml'
+      - 'cluster-autoscaler/**'
+  pull_request:
+    paths:
+      - '.github/workflows/eurosky-ci.yml'
+      - 'cluster-autoscaler/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/eurosky-social/autoscaler
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    if: github.repository == 'eurosky-social/autoscaler'
+    defaults:
+      run:
+        working-directory: cluster-autoscaler
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cluster-autoscaler/go.mod
+          cache-dependency-path: cluster-autoscaler/go.sum
+      - name: Vet
+        run: go vet -tags upcloud ./cloudprovider/upcloud/...
+      - name: Test
+        run: go test -tags upcloud -race ./cloudprovider/upcloud/...
+
+  image:
+    runs-on: ubuntu-latest
+    if: github.repository == 'eurosky-social/autoscaler'
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        working-directory: cluster-autoscaler
+        run: |
+          # The cluster-autoscaler core this tree builds against: sigs.k8s.io/cluster-autoscaler v0.0.0-k8s.v1.37.0 -> 1.37.0
+          core=$(sed -n 's|^[[:space:]]*sigs.k8s.io/cluster-autoscaler v0.0.0-k8s.v\([0-9.]*\).*|\1|p' go.mod | head -1)
+          [ -n "$core" ] || { echo "::error::no sigs.k8s.io/cluster-autoscaler version in go.mod"; exit 1; }
+          echo "tag=${core}-eurosky-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: cluster-autoscaler
+          file: cluster-autoscaler/Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.tag }}
+          build-args: |
+            GOARCH=amd64
+            BUILD_TAGS=upcloud
+            LDFLAGS=-s -X k8s.io/autoscaler/cluster-autoscaler/version.ClusterAutoscalerVersion=${{ steps.version.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Summary
+        env:
+          REF: ${{ env.IMAGE }}:${{ steps.version.outputs.tag }}
+          PUSHED: ${{ github.event_name != 'pull_request' }}
+        run: |
+          echo "\`$REF\`, pushed: $PUSHED" >> "$GITHUB_STEP_SUMMARY"

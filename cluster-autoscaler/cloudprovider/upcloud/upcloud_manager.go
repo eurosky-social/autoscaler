@@ -50,6 +50,8 @@ type manager struct {
 	nodeGroupSpecs map[string]dynamic.NodeGroupSpec
 
 	maxNodesTotal int
+	// zone of the cluster, for the zone labels of node templates
+	zone string
 
 	mu sync.Mutex
 }
@@ -68,7 +70,7 @@ func (m *manager) refresh(ctx context.Context) error {
 		return err
 	}
 	for _, g := range upcloudNodeGroups {
-		nodes, err := nodeGroupNodes(ctx, m.svc, m.clusterID, g.Name)
+		nodes, nodeNames, err := nodeGroupNodes(ctx, m.svc, m.clusterID, g.Name)
 		if err != nil {
 			klog.ErrorS(err, "failed to get node group nodes")
 			return err
@@ -81,7 +83,12 @@ func (m *manager) refresh(ctx context.Context) error {
 			maxSize:   m.maxNodesTotal,
 			svc:       m.svc,
 			nodes:     nodes,
+			nodeNames: nodeNames,
 			mu:        sync.Mutex{},
+		}
+		// Without a template the group still scales, but not up from zero.
+		if group.template, group.templateErr = newNodeTemplate(&g, m.zone); group.templateErr != nil {
+			klog.V(logInfo).Infof("node group %s cannot be scaled up from zero: %v", group.name, group.templateErr)
 		}
 		if spec, ok := m.nodeGroupSpecs[group.name]; ok && spec.Name == group.name {
 			group.minSize = spec.MinSize
@@ -102,11 +109,18 @@ func newManager(ctx context.Context, svc upCloudService, cfg upCloudConfig, opts
 		return nil, fmt.Errorf("cluster ID %s is not valid UUID %w", envUpCloudClusterID, err)
 	}
 
-	maxNodesTotal, err := clusterMaxNodes(ctx, svc, clusterUUID, opts.MaxNodesTotal)
+	cluster, err := getCluster(ctx, svc, clusterUUID)
 	if err != nil {
 		return nil, err
 	}
-	nodeGroupSpecs, err := nodeGroupSpecsFromDiscoveryOptions(&do, nodeGroupMinSize == 0, maxNodesTotal)
+	maxNodesTotal, err := clusterMaxNodes(ctx, svc, cluster, opts.MaxNodesTotal)
+	if err != nil {
+		return nil, err
+	}
+	// A node group may be given a minimum of zero (`--nodes=0:<max>:<name>`): its
+	// node template lets it scale up again. A group without a spec keeps
+	// nodeGroupMinSize.
+	nodeGroupSpecs, err := nodeGroupSpecsFromDiscoveryOptions(&do, true, maxNodesTotal)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +128,7 @@ func newManager(ctx context.Context, svc upCloudService, cfg upCloudConfig, opts
 	return &manager{
 		clusterID:      clusterUUID,
 		maxNodesTotal:  maxNodesTotal,
+		zone:           cluster.Zone,
 		svc:            svc,
 		nodeGroups:     make([]*upCloudNodeGroup, 0),
 		nodeGroupSpecs: nodeGroupSpecs,
@@ -139,24 +154,27 @@ func nodeGroupSpecsFromDiscoveryOptions(do *cloudprovider.NodeGroupDiscoveryOpti
 	return specs, nil
 }
 
-func clusterMaxNodes(ctx context.Context, svc upCloudService, clusterID uuid.UUID, requestedMaxNodesTotal int) (int, error) {
+func getCluster(ctx context.Context, svc upCloudService, clusterID uuid.UUID) (*upcloud.KubernetesCluster, error) {
 	cluster, err := svc.GetKubernetesCluster(ctx, &request.GetKubernetesClusterRequest{
 		UUID: clusterID.String(),
 	})
 	if err != nil {
 		var p *upcloud.Problem
 		if !errors.As(err, &p) {
-			return requestedMaxNodesTotal, err
+			return nil, err
 		}
 		if p.Status == http.StatusForbidden {
-			return requestedMaxNodesTotal, fmt.Errorf("unable to get cluster %s info, permission denied", clusterID.String())
+			return nil, fmt.Errorf("unable to get cluster %s info, permission denied", clusterID.String())
 		}
 		if p.Status == http.StatusNotFound {
-			return requestedMaxNodesTotal, fmt.Errorf("cluster %s not found", clusterID.String())
+			return nil, fmt.Errorf("cluster %s not found", clusterID.String())
 		}
-		return requestedMaxNodesTotal, err
+		return nil, err
 	}
+	return cluster, nil
+}
 
+func clusterMaxNodes(ctx context.Context, svc upCloudService, cluster *upcloud.KubernetesCluster, requestedMaxNodesTotal int) (int, error) {
 	plan, err := clusterPlanByName(ctx, svc, cluster.Plan)
 	if err != nil {
 		return requestedMaxNodesTotal, err
@@ -184,26 +202,31 @@ func clusterPlanByName(ctx context.Context, svc upCloudService, name string) (up
 	return upcloud.KubernetesPlan{}, fmt.Errorf("can't get cluster plan by name '%s'", name)
 }
 
-func nodeGroupNodes(ctx context.Context, svc upCloudService, clusterID uuid.UUID, name string) ([]cloudprovider.Instance, error) {
+// nodeGroupNodes returns the instances of a node group, and the UpCloud node name
+// of each by instance ID.
+func nodeGroupNodes(ctx context.Context, svc upCloudService, clusterID uuid.UUID, name string) ([]cloudprovider.Instance, map[string]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeoutGetRequest)
 	defer cancel()
 	instances := make([]cloudprovider.Instance, 0)
+	names := make(map[string]string)
 	klog.V(logInfo).Infof("fetching node group %s/%s details", clusterID.String(), name)
 	ng, err := svc.GetKubernetesNodeGroup(ctx, &request.GetKubernetesNodeGroupRequest{
 		ClusterUUID: clusterID.String(),
 		Name:        name,
 	})
 	if err != nil {
-		return instances, err
+		return instances, names, err
 	}
 	for i := range ng.Nodes {
 		node := ng.Nodes[i]
+		id := fmt.Sprintf("upcloud:////%s", node.UUID)
 		instances = append(instances, cloudprovider.Instance{
-			Id:     fmt.Sprintf("upcloud:////%s", node.UUID),
+			Id:     id,
 			Status: nodeStateToInstanceStatus(node.State),
 		})
+		names[id] = node.Name
 	}
-	return instances, err
+	return instances, names, err
 }
 
 func nodeStateToInstanceStatus(nodeState upcloud.KubernetesNodeState) *cloudprovider.InstanceStatus {
